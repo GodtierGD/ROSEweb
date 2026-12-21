@@ -221,7 +221,12 @@ async function handleListEvents(env) {
 async function handleListDebug(env) {
   const { meta } = await getClanCompletionsCached(env);
   const rated = await getRatedEntries(env);
-  return json({ ratedLevelsOnList: rated.length, ...meta });
+  const flexi = await getFlexiCached(env).catch((err) => ({ error: String(err) }));
+  return json({
+    ratedLevelsOnList: rated.length,
+    ...meta,
+    flexi: { rowsReadFromSheet: flexi.rows ?? 0, recordsKept: flexi.records?.length ?? 0, error: flexi.error ?? null, skipped: flexi.skipped ?? [] },
+  });
 }
 
 async function handleList(env, ctx, request) {
@@ -449,10 +454,10 @@ async function refreshProfileStore(env, members) {
 // level AREDL-uuid -> { level, completions: [{ member, record }] }, merged
 // from every clan member's own profile. See the file-header comment above
 // for why this replaces the clan endpoint's first-victor-only records.
-async function getClanCompletionsCached(env) {
+async function getProfileCompletionsCached(env) {
   // An incomplete result (some members' records never loaded) is only kept for
   // a minute so it fills in quickly; a complete one for 15 minutes.
-  return cached(env, "completions:v4", (r) => (r.meta.profilesMissing ? 60 : 900), async () => {
+  return cached(env, "completions:v5", (r) => (r.meta.profilesMissing ? 60 : 900), async () => {
     const [roster, levels] = await Promise.all([getClanRosterCached(env), fetchAredlLevels(env)]);
     const levelById = new Map(levels.map((l) => [l.id, l]));
 
@@ -473,27 +478,37 @@ async function getClanCompletionsCached(env) {
       }
     }
 
-    // FLEXIRECORDS: completions AREDL didn't accept but the clan does. An
-    // AREDL record for the same member+level always wins over a flexi one.
-    const flexi = await loadFlexiRecords(env, roster, levels);
-    for (const { member, level, record } of flexi) {
-      if (!byLevel.has(level.id)) byLevel.set(level.id, { level, completions: [] });
-      const entry = byLevel.get(level.id);
-      if (entry.completions.some((c) => c.member.id === member.id)) continue;
-      entry.completions.push({ member, record });
-    }
-
     const meta = {
       roster: roster.length,
       membersWalked: members.length,
       profilesMissing,
       profilesStale,
       levelsWithCompletions: byLevel.size,
-      flexiRecords: flexi.length,
       builtAt: new Date().toISOString(),
     };
     return { byLevel: Object.fromEntries(byLevel), members: perMember.map((p) => p.member), meta };
   });
+}
+
+// The completions every page reads: the cached AREDL profile completions
+// plus the FLEXIRECORDS sheet merged in. The sheet has its own short cache
+// (see getFlexiCached) so new rows show up within a couple of minutes instead
+// of waiting out the 15-minute profile cache, and a problem reading it can
+// never take the list down — it just leaves flexi records out.
+async function getClanCompletionsCached(env) {
+  const [base, flexi] = await Promise.all([
+    getProfileCompletionsCached(env),
+    getFlexiCached(env).catch((err) => ({ records: [], rows: 0, skipped: [], error: String(err) })),
+  ]);
+  const byLevel = base.byLevel; // freshly parsed per call, safe to extend
+  // An AREDL record for the same member+level always wins over a flexi one.
+  for (const { member, level, record } of flexi.records) {
+    if (!byLevel[level.id]) byLevel[level.id] = { level, completions: [] };
+    const entry = byLevel[level.id];
+    if (entry.completions.some((c) => c.member.id === member.id)) continue;
+    entry.completions.push({ member, record });
+  }
+  return { ...base, byLevel, meta: { ...base.meta, flexiRecords: flexi.records.length, flexiError: flexi.error ?? null } };
 }
 
 /* ============================================================
@@ -653,12 +668,13 @@ async function handleFlexiDebug(env, request) {
 }
 
 async function loadFlexiRecords(env, roster, levels) {
+  const skipped = [];
   let rows;
   try {
     rows = await fetchSheetRows(env, "FLEXIRECORDS");
   } catch (err) {
-    console.warn("FLEXIRECORDS tab not readable (optional):", String(err));
-    return [];
+    console.warn("FLEXIRECORDS tab not readable:", String(err));
+    return { records: [], rows: 0, skipped, error: `couldn't read the FLEXIRECORDS tab: ${String(err)}` };
   }
 
   const levelByName = new Map(levels.map((l) => [normName(l.name), l]));
@@ -667,9 +683,9 @@ async function loadFlexiRecords(env, roster, levels) {
 
   const parsed = rows
     .map((r) => ({
-      levelName: pick(r, "levelname", "level"),
-      player: pick(r, "playername", "player"),
-      video: String(pick(r, "videolink", "video")).trim(),
+      levelName: String(pick(r, "levelname", "level") || "").trim(),
+      player: String(pick(r, "playername", "player") || "").trim(),
+      video: String(pick(r, "videolink", "video") || "").trim(),
       compDate: parseDMY(pick(r, "compdate", "date")),
     }))
     .filter((r) => r.levelName && r.player);
@@ -677,22 +693,38 @@ async function loadFlexiRecords(env, roster, levels) {
   const ids = [...new Set(parsed.map((r) => extractYouTubeIdServer(r.video)).filter(Boolean))];
   const videoDates = ids.length ? await resolveVideoDates(env, ids) : {};
 
-  const out = [];
+  const records = [];
+  const skip = (msg) => { skipped.push(msg); console.warn(`FLEXIRECORDS: ${msg}`); };
   for (const r of parsed) {
     const level = levelByName.get(normName(r.levelName));
     const member = memberByName.get(normName(r.player));
-    if (!level) { console.warn(`FLEXIRECORDS: no AREDL level named "${r.levelName}" — skipped.`); continue; }
-    if (!member) { console.warn(`FLEXIRECORDS: "${r.player}" isn't in the clan roster — skipped.`); continue; }
+    if (!level) { skip(`no AREDL level named "${r.levelName}" (${r.player}) — skipped`); continue; }
+    if (!member) { skip(`"${r.player}" isn't in the clan roster (${r.levelName}) — skipped`); continue; }
     const id = extractYouTubeIdServer(r.video);
     const achievedAt = (id && videoDates[id]) || r.compDate; // video date preferred over ?COMPDATE
-    if (!achievedAt && !r.video) { console.warn(`FLEXIRECORDS: ${r.player} / ${r.levelName} has neither ?VIDEOLINK nor ?COMPDATE — skipped.`); continue; }
+    if (!achievedAt && !r.video) { skip(`${r.player} / ${r.levelName} has neither ?VIDEOLINK nor ?COMPDATE — skipped`); continue; }
     // A record with a video but no readable date is still a completion: it
     // counts on the List and Members, just not on Monthly (needs a date), and
     // it sorts after dated completions when picking a level's first victor.
-    if (!achievedAt) console.warn(`FLEXIRECORDS: kept ${r.player} / ${r.levelName} without a date (video date lookup failed, no ?COMPDATE).`);
-    out.push({ member, level, record: { level_id: level.id, achieved_at: achievedAt || null, video_url: r.video || null, flexi: true } });
+    if (!achievedAt) skip(`${r.player} / ${r.levelName} kept without a date (video date lookup failed, no ?COMPDATE)`);
+    records.push({ member, level, record: { level_id: level.id, achieved_at: achievedAt || null, video_url: r.video || null, flexi: true } });
   }
-  return out;
+  return { records, rows: rows.length, skipped, error: null };
+}
+
+// Short cache so edits to the sheet appear quickly (the heavy profile data is
+// cached for 15 minutes separately). Never throws: a failure is reported in
+// `error` (shown by /api/list-debug) and the list simply loads without flexi records.
+async function getFlexiCached(env) {
+  return cached(env, "flexi:v1", 120, async () => {
+    try {
+      const [roster, levels] = await Promise.all([getClanRosterCached(env), getLevelIndexCached(env)]);
+      return await loadFlexiRecords(env, roster, levels);
+    } catch (err) {
+      console.warn("Flexi records skipped:", String(err));
+      return { records: [], rows: 0, skipped: [], error: String(err) };
+    }
+  });
 }
 
 // "40-85, 60-100" -> [{start:40,end:85,kind:"run"}, {start:60,end:100,kind:"finish"}].
@@ -718,9 +750,12 @@ function parseRuns(raw) {
 // an hour so the Progress page can find a level's difficulty and thumbnail
 // without pulling the whole level list on every refresh.
 async function getLevelIndexCached(env) {
-  return cached(env, "level-index:v1", 3600, async () => {
+  return cached(env, "level-index:v2", 3600, async () => {
     const levels = await fetchAredlLevels(env);
-    return levels.map((l) => ({ id: l.id, levelId: l.level_id ?? null, name: l.name, position: l.position ?? null }));
+    return levels.map((l) => ({
+      id: l.id, level_id: l.level_id ?? null, name: l.name, position: l.position ?? null,
+      status: l.status ?? null, points: l.points ?? null, publisher: l.publisher ?? null, creators: l.creators ?? null,
+    }));
   });
 }
 
@@ -800,7 +835,7 @@ async function handleProgress(env) {
       rank: lvl ? lvl.position ?? 9999 : un && un.est != null ? un.est : 9999,
       rankKnown: known,
       id: lvl ? lvl.id : null,
-      levelId: lvl ? lvl.levelId : null,
+      levelId: lvl ? lvl.level_id : null,
       name: lvl ? lvl.name : un ? un.name : r.level,
       unrated: !!un,
       verifier: r.player,
@@ -1154,7 +1189,7 @@ function discordAvatarUrl(m) {
 async function getMembersCached(env) {
   // Built from the completions, so if those were incomplete this is too: keep it only briefly.
   let incomplete = false;
-  return cached(env, "members:v15", () => (incomplete ? 60 : 900), async () => {
+  return cached(env, "members:v16", () => (incomplete ? 60 : 120), async () => {
     const { byLevel, members, meta } = await getClanCompletionsCached(env);
     incomplete = !!meta?.profilesMissing;
     const clanPoints = buildClanPointsMap(byLevel);
