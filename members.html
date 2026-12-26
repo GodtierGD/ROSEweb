@@ -122,7 +122,7 @@
       ? `<img class="m-avatar" src="${esc(m.avatar)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=&quot;m-avatar fallback&quot;>${initial}</div>'">`
       : `<div class="m-avatar fallback">${initial}</div>`;
     return `
-      <div class="member-card" data-card="${i}" data-name="${esc((m.name || "").toLowerCase().trim())}">
+      <div class="member-card" data-card="${i}" data-name="${esc((m.name || "").toLowerCase().trim())}" data-aliases="${esc((m.aliases || []).map(a => String(a).toLowerCase().trim()).join("|"))}">
         <div class="bg-layer" style="background:${fallbackGradient(i)};"></div>
         <div class="fade-layer"></div>
         <div class="member-row" role="button" tabindex="0" aria-expanded="false">
@@ -169,7 +169,7 @@
     // open that member's dropdown and scroll them into view.
     const wanted = new URLSearchParams(location.search).get("member");
     if (wanted) {
-      const card = [...mount.querySelectorAll(".member-card")].find(c => c.dataset.name === wanted.toLowerCase().trim());
+      const card = [...mount.querySelectorAll(".member-card")].find(c => { const w = wanted.toLowerCase().trim(); return c.dataset.name === w || (c.dataset.aliases || "").split("|").includes(w); });
       if (card) {
         const row = card.querySelector(".member-row");
         if (!card.classList.contains("open")) toggle(row);

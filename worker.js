@@ -222,9 +222,20 @@ async function handleListDebug(env) {
   const { meta } = await getClanCompletionsCached(env);
   const rated = await getRatedEntries(env);
   const flexi = await getFlexiCached(env).catch((err) => ({ error: String(err) }));
+  let unrated = { error: null, levels: 0, victorNamesNotInRoster: [] };
+  try {
+    const [groups, roster] = await Promise.all([getUnratedLevelsCached(env), getClanRosterCached(env)]);
+    const info = rosterNameInfo(roster);
+    const missing = new Set();
+    for (const g of groups) for (const v of g.victors) if (!info.has(normName(v.player))) missing.add(v.player);
+    unrated = { error: null, levels: groups.length, victorNamesNotInRoster: [...missing] };
+  } catch (err) {
+    unrated.error = String(err);
+  }
   return json({
     ratedLevelsOnList: rated.length,
     ...meta,
+    unrated,
     flexi: { rowsReadFromSheet: flexi.rows ?? 0, recordsKept: flexi.records?.length ?? 0, error: flexi.error ?? null, skipped: flexi.skipped ?? [] },
   });
 }
@@ -817,8 +828,7 @@ async function handleProgress(env) {
 
   const [index, roster] = await Promise.all([getLevelIndexCached(env), getClanRosterCached(env).catch(() => [])]);
   const byName = new Map(index.map((l) => [normName(l.name), l]));
-  const countryByName = new Map();
-  for (const m of roster) for (const n of [m.global_name, m.username]) if (n && !countryByName.has(normName(n))) countryByName.set(normName(n), m.country ?? null);
+  const nameInfo = rosterNameInfo(roster);
 
   let unratedPos = null;
   if ([...merged.values()].some((r) => !byName.has(normName(r.level)))) {
@@ -838,8 +848,8 @@ async function handleProgress(env) {
       levelId: lvl ? lvl.level_id : null,
       name: lvl ? lvl.name : un ? un.name : r.level,
       unrated: !!un,
-      verifier: r.player,
-      verifierCountry: countryByName.get(normName(r.player)) ?? null,
+      verifier: nameInfo.get(normName(r.player))?.name ?? r.player,
+      verifierCountry: nameInfo.get(normName(r.player))?.country ?? null,
       followingVictors: [],
       points: null,
       videoUrl: null,
@@ -957,6 +967,19 @@ function parseNum(v) {
      spaced if several unrated levels sit in the same gap; the very top
      and bottom use 500 / 1 as the outer bound).
    ============================================================ */
+// normalised name (display name OR username) -> that member's canonical display
+// name + country. Sheets are typed by hand ("GDsyth"), AREDL has "Syth" — this
+// lets every sheet-sourced name resolve to the real member, so cards show the
+// same name as everywhere else and profile links find them.
+function rosterNameInfo(roster) {
+  const info = new Map();
+  for (const m of roster) {
+    const entry = { name: m.global_name || m.username, country: m.country ?? null };
+    for (const n of [m.global_name, m.username]) if (n && !info.has(normName(n))) info.set(normName(n), entry);
+  }
+  return info;
+}
+
 function cleanUnratedName(raw) {
   let name = String(raw ?? "").trim();
   let verifierHint = false, firstHint = false;
@@ -993,15 +1016,17 @@ async function getUnratedLevelsCached(env) {
 }
 
 // One sheet group -> a card entry shaped like a list entry.
-function unratedEntry(g, countryByName) {
+function unratedEntry(g, nameInfo) {
+  const canon = (n) => nameInfo.get(normName(n))?.name ?? n; // sheet name -> the member's real display name
   const ordered = [...g.victors].sort((a, b) => (b.isVerifier - a.isVerifier) || (b.isFirst - a.isFirst));
   const shown = ordered[0];
-  const seen = new Set([normName(shown.player)]);
+  const seen = new Set([normName(canon(shown.player))]);
   const following = [];
   for (const v of ordered.slice(1)) {
-    if (seen.has(normName(v.player))) continue;
-    seen.add(normName(v.player));
-    following.push(v.player);
+    const name = canon(v.player);
+    if (seen.has(normName(name))) continue;
+    seen.add(normName(name));
+    following.push(name);
   }
   return {
     unrated: true,
@@ -1009,12 +1034,12 @@ function unratedEntry(g, countryByName) {
     rank: null,
     name: g.name,
     creator: "Unknown",
-    verifier: shown.player,
-    verifierCountry: countryByName.get(normName(shown.player)) ?? null,
+    verifier: canon(shown.player),
+    verifierCountry: nameInfo.get(normName(shown.player))?.country ?? null,
     points: null,
     videoUrl: shown.videoUrl || ordered.find((v) => v.videoUrl)?.videoUrl || null,
-    // each victor's own video, so a member's profile can link THEIR completion
-    victorVideos: Object.fromEntries(g.victors.filter((v) => v.videoUrl).map((v) => [normName(v.player), v.videoUrl])),
+    // each victor's own video (keyed by their display name), so a member's profile can link THEIR completion
+    victorVideos: Object.fromEntries(g.victors.filter((v) => v.videoUrl).map((v) => [normName(canon(v.player)), v.videoUrl])),
     achievedAt: null,
     followingVictors: following,
     clanRank: g.clanRank,
@@ -1028,10 +1053,7 @@ function unratedEntry(g, countryByName) {
 // already carry clan-curve points. Rated entries get a `combinedRank` too.
 async function combineWithUnrated(env, rated) {
   const [groups, roster] = await Promise.all([getUnratedLevelsCached(env), getClanRosterCached(env)]);
-  const countryByName = new Map();
-  for (const m of roster) for (const n of [m.global_name, m.username]) if (n && !countryByName.has(normName(n))) countryByName.set(normName(n), m.country ?? null);
-
-  const unratedAll = groups.map((g) => unratedEntry(g, countryByName));
+  const unratedAll = groups.map((g) => unratedEntry(g, rosterNameInfo(roster)));
   const placed = unratedAll
     .filter((u) => u.clanRank != null)
     .sort((a, b) => a.clanRank - b.clanRank || a.sheetIndex - b.sheetIndex);
@@ -1189,7 +1211,7 @@ function discordAvatarUrl(m) {
 async function getMembersCached(env) {
   // Built from the completions, so if those were incomplete this is too: keep it only briefly.
   let incomplete = false;
-  return cached(env, "members:v16", () => (incomplete ? 60 : 120), async () => {
+  return cached(env, "members:v17", () => (incomplete ? 60 : 120), async () => {
     const { byLevel, members, meta } = await getClanCompletionsCached(env);
     incomplete = !!meta?.profilesMissing;
     const clanPoints = buildClanPointsMap(byLevel);
@@ -1238,6 +1260,7 @@ async function getMembersCached(env) {
       name: m.global_name || m.username,
       points: Math.round((pointsById.get(m.id) || 0) * 100) / 100,
       country: m.country ?? null,
+      aliases: [m.global_name, m.username].filter(Boolean), // lets profile links match either name
       avatar: discordAvatarUrl(m),
       stats: statsById.get(m.id) ?? EMPTY_MEMBER_STATS,
       youtube: null,
